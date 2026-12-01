@@ -7,20 +7,30 @@ using System.Text;
 
 public class MockMetaAIManager : MonoBehaviour
 {
+    // 評価実験用のモード定義
+    public enum ExperimentMode
+    {
+        MultiAgentAI,    // 提案手法：マルチエージェントDDA（記憶・計画・行動）
+        SimpleRuleDDA,   // 比較手法1：単純ルールベースDDA（クリア+10% / ミス-10%）
+        FixedDifficulty  // 比較手法2：難易度固定（50%固定）
+    }
+
     [System.Serializable]
     public class LogData
     {
-        public float survivalTime;        // 生存時間（またはクリア時間）
-        public int missCount;             // 累計ミス回数
-        public float currentProbability;  // 現在の試練確率
-        public int jumpCount;             // 実際のジャンプ回数
-        public float leftInputTime;       // 左キー入力時間
-        public float rightInputTime;      // 右キー入力時間
-        public int reachedPieceCount;     // 到達したピース数
-        public string deathPieceType;     // 敗因地形
-        public bool isCleared;            // クリア成否
-        public int staminaDepletedCount;  // 【追加】スタミナ切れ回数
-        public float totalDashTime;       // 【追加】ダッシュ合計時間
+        public string experimentMode;      // 実験モード名
+        public float survivalTime;         // 生存時間（またはクリア時間）
+        public int missCount;              // 累計ミス回数
+        public float currentProbability;   // プレイ時の試練確率
+        public float presetNextProbability;// 比較モード時にUnity側で算出した次周回確率
+        public int jumpCount;              // 累計ジャンプ回数
+        public float leftInputTime;        // 左キー入力時間
+        public float rightInputTime;       // 右キー入力時間
+        public int reachedPieceCount;      // 到達したピース数
+        public string deathPieceType;      // 敗因地形
+        public bool isCleared;             // クリア成否
+        public int staminaDepletedCount;   // スタミナ切れ回数
+        public float totalDashTime;        // ダッシュ合計時間
     }
 
     [System.Serializable]
@@ -30,13 +40,27 @@ public class MockMetaAIManager : MonoBehaviour
         public string message;
     }
 
+    [Header("実験モード設定")]
+    public ExperimentMode experimentMode = ExperimentMode.MultiAgentAI;
+    public float fixedProbability = 0.5f;   // FixedDifficulty時の固定確率
+    public float ruleStepDelta = 0.10f;     // SimpleRuleDDA時の増減幅（±10%）
+    public bool showGmTextInBaseline = false; // 比較モード時に定型メッセージを表示するか
+
     [Header("通信設定")]
     public string serverUrl = "http://127.0.0.1:5000/api/evaluate";
 
-    [Header("GMのUI設定")]
-    public TextMeshProUGUI gmText;
+    [Header("プレイヤー公開用UI設定")]
+    public TextMeshProUGUI clearProgressText; // クリア数表示（例: 0 / 10）
+    public TextMeshProUGUI playTimeText;      // ステージごとのプレイタイム（0:00）
+    public TextMeshProUGUI gmText;            // GMのセリフ表示
+    public TextMeshProUGUI goalText;          // ゴール・全クリア時のメッセージ表示
+
+    [Header("デバッグ用UI設定")]
     public TextMeshProUGUI debugText;
-    public TextMeshProUGUI goalText;
+    public bool showDebugUI = true;           // 被験者実験時はfalseにする（Hキーでも切替可）
+
+    [Header("実験・クリア条件の設定")]
+    public int targetClearCount = 10;
 
     [Header("地形ピース（Prefab）の登録")]
     public GameObject startPrefab;
@@ -67,8 +91,11 @@ public class MockMetaAIManager : MonoBehaviour
     private float trialProbability = 0.5f;
     private float currentSurvivalTime = 0f;
     private int totalMissCount = 0;
+    private int currentClearCount = 0;
+    private int consecutiveHoleCount = 0;
     private bool isPlaying = false;
     private bool isThinking = false;
+    private bool isGameCompleted = false;
 
     // --- 行動分析用ログ変数 ---
     private float currentLeftTime = 0f;
@@ -76,7 +103,18 @@ public class MockMetaAIManager : MonoBehaviour
 
     void Start()
     {
+        trialProbability = (experimentMode == ExperimentMode.FixedDifficulty) ? fixedProbability : 0.5f;
+
+        if (debugText != null) debugText.gameObject.SetActive(showDebugUI);
+        if (gmText != null && experimentMode != ExperimentMode.MultiAgentAI && !showGmTextInBaseline)
+        {
+            gmText.text = "";
+        }
+
+        UpdatePublicClearUI();
+        UpdatePlayTimeUI();
         UpdateDebugDisplay();
+
         if (player != null)
         {
             playerStartPos = player.position;
@@ -87,10 +125,28 @@ public class MockMetaAIManager : MonoBehaviour
 
     void Update()
     {
+        // Hキーでデバッグ表示のON/OFFを切り替え（実験本番前の切り替え用）
+        if (Input.GetKeyDown(KeyCode.H))
+        {
+            showDebugUI = !showDebugUI;
+            if (debugText != null) debugText.gameObject.SetActive(showDebugUI);
+        }
+
+        // 全クリア後に「P」キーを押すと、UnityとPythonの両方を初期状態へリセット
+        if (isGameCompleted)
+        {
+            if (Input.GetKeyDown(KeyCode.P))
+            {
+                RestartFullExperiment();
+            }
+            return;
+        }
+
         if (isPlaying)
         {
             currentSurvivalTime += Time.deltaTime;
             RecordPlayerInputs();
+            UpdatePlayTimeUI();
             UpdateDebugDisplay();
         }
 
@@ -111,18 +167,11 @@ public class MockMetaAIManager : MonoBehaviour
         }
     }
 
-    // 左右入力時間のみを計測（ジャンプ数はPlayerControllerから取得）
     private void RecordPlayerInputs()
     {
         float h = Input.GetAxisRaw("Horizontal");
-        if (h < -0.1f)
-        {
-            currentLeftTime += Time.deltaTime;
-        }
-        else if (h > 0.1f)
-        {
-            currentRightTime += Time.deltaTime;
-        }
+        if (h < -0.1f) currentLeftTime += Time.deltaTime;
+        else if (h > 0.1f) currentRightTime += Time.deltaTime;
     }
 
     private (int reachedCount, string pieceType) AnalyzePlayerLocation()
@@ -144,8 +193,25 @@ public class MockMetaAIManager : MonoBehaviour
         return (reached, lastType);
     }
 
+    // 比較モード用：次周回の確率をUnity側で計算する
+    private float CalculateBaselineNextProbability(bool isCleared)
+    {
+        if (experimentMode == ExperimentMode.FixedDifficulty)
+        {
+            return fixedProbability;
+        }
+        else if (experimentMode == ExperimentMode.SimpleRuleDDA)
+        {
+            float delta = isCleared ? ruleStepDelta : -ruleStepDelta;
+            return Mathf.Clamp(Mathf.Round((trialProbability + delta) * 100f) / 100f, 0.10f, 0.95f);
+        }
+        return trialProbability;
+    }
+
     public void OnPlayerDeath()
     {
+        if (isGameCompleted || !isPlaying) return;
+
         isPlaying = false;
         totalMissCount++;
 
@@ -154,14 +220,27 @@ public class MockMetaAIManager : MonoBehaviour
         int depleted = playerController != null ? playerController.staminaDepletedCount : 0;
         float dashTime = playerController != null ? playerController.totalDashTime : 0f;
 
-        Debug.Log($"【死亡ログ】生存:{currentSurvivalTime:F1}s, ジャンプ:{jumps}回, スタミナ切れ:{depleted}回, ダッシュ:{dashTime:F1}s, 到達:{locInfo.reachedCount}個, 敗因:{locInfo.pieceType}");
+        float prevProb = trialProbability;
+        float presetNextProb = CalculateBaselineNextProbability(false);
+
+        // 比較モード時は通信待ちをせず即座に確率と定型文を反映
+        if (experimentMode != ExperimentMode.MultiAgentAI)
+        {
+            trialProbability = presetNextProb;
+            if (gmText != null)
+            {
+                gmText.text = showGmTextInBaseline ? "ドンマイ！もう一度挑戦しよう！" : "";
+            }
+            UpdateDebugDisplay();
+        }
 
         if (!isThinking)
         {
-            StartCoroutine(SendLogToAI(
+            StartCoroutine(SendLogToServer(
                 currentSurvivalTime,
                 totalMissCount,
-                trialProbability,
+                prevProb,
+                presetNextProb,
                 jumps,
                 currentLeftTime,
                 currentRightTime,
@@ -178,21 +257,37 @@ public class MockMetaAIManager : MonoBehaviour
 
     public void OnPlayerGoal()
     {
+        if (isGameCompleted || !isPlaying) return;
+
         isPlaying = false;
-        if (goalText != null) goalText.gameObject.SetActive(true);
+        currentClearCount++;
+        UpdatePublicClearUI();
+        UpdatePlayTimeUI();
 
         int jumps = playerController != null ? playerController.totalJumpCount : 0;
         int depleted = playerController != null ? playerController.staminaDepletedCount : 0;
         float dashTime = playerController != null ? playerController.totalDashTime : 0f;
 
-        Debug.Log($"【クリアログ】タイム:{currentSurvivalTime:F1}s, ジャンプ:{jumps}回, スタミナ切れ:{depleted}回, ダッシュ:{dashTime:F1}s");
+        float prevProb = trialProbability;
+        float presetNextProb = CalculateBaselineNextProbability(true);
+
+        if (experimentMode != ExperimentMode.MultiAgentAI)
+        {
+            trialProbability = presetNextProb;
+            if (gmText != null)
+            {
+                gmText.text = showGmTextInBaseline ? "クリアおめでとう！次へ進もう！" : "";
+            }
+            UpdateDebugDisplay();
+        }
 
         if (!isThinking)
         {
-            StartCoroutine(SendLogToAI(
+            StartCoroutine(SendLogToServer(
                 currentSurvivalTime,
                 totalMissCount,
-                trialProbability,
+                prevProb,
+                presetNextProb,
                 jumps,
                 currentLeftTime,
                 currentRightTime,
@@ -205,18 +300,38 @@ public class MockMetaAIManager : MonoBehaviour
         }
 
         currentSurvivalTime = 0f;
+
+        if (currentClearCount >= targetClearCount)
+        {
+            isGameCompleted = true;
+            if (goalText != null)
+            {
+                goalText.text = "GAME CLEAR!\nCongratulations!\n";
+                goalText.gameObject.SetActive(true);
+            }
+            UpdateDebugDisplay();
+            return;
+        }
+
+        if (goalText != null)
+        {
+            goalText.text = $"STAGE CLEAR! ({currentClearCount}/{targetClearCount})";
+            goalText.gameObject.SetActive(true);
+        }
         StartCoroutine(WaitAndResetForGoal());
     }
 
-    private IEnumerator SendLogToAI(float survivalTime, int missCount, float currentProb, int jumps, float leftTime, float rightTime, int reached, string pieceType, bool cleared, int depleted, float dashTime)
+    private IEnumerator SendLogToServer(float survivalTime, int missCount, float currentProb, float presetNextProb, int jumps, float leftTime, float rightTime, int reached, string pieceType, bool cleared, int depleted, float dashTime)
     {
         isThinking = true;
 
         LogData log = new LogData
         {
+            experimentMode = experimentMode.ToString(),
             survivalTime = survivalTime,
             missCount = missCount,
             currentProbability = currentProb,
+            presetNextProbability = presetNextProb,
             jumpCount = jumps,
             leftInputTime = leftTime,
             rightInputTime = rightTime,
@@ -238,20 +353,44 @@ public class MockMetaAIManager : MonoBehaviour
 
             if (request.result != UnityWebRequest.Result.Success)
             {
-                Debug.LogError("AIサーバーとの通信エラー: " + request.error);
+                Debug.LogError("サーバーとの通信エラー: " + request.error);
             }
-            else
+            else if (experimentMode == ExperimentMode.MultiAgentAI)
             {
+                // MultiAgentAIモードの時のみ、AIの決定した確率とセリフを反映
                 string responseText = request.downloadHandler.text;
                 ResponseData response = JsonUtility.FromJson<ResponseData>(responseText);
 
                 trialProbability = response.newProbability;
-                gmText.text = response.message;
+                if (gmText != null) gmText.text = response.message;
                 UpdateDebugDisplay();
             }
         }
 
         isThinking = false;
+    }
+
+    // Python側の記憶（Memory）をリセットする通信
+    private IEnumerator SendResetMemoryToServer()
+    {
+        string resetUrl = serverUrl.Replace("/api/evaluate", "/api/reset_memory");
+        using (UnityWebRequest request = new UnityWebRequest(resetUrl, "POST"))
+        {
+            request.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes("{}"));
+            request.downloadHandler = new DownloadHandlerBuffer();
+            request.SetRequestHeader("Content-Type", "application/json");
+
+            yield return request.SendWebRequest();
+
+            if (request.result == UnityWebRequest.Result.Success)
+            {
+                Debug.Log("【システム通知】Pythonサーバー側の記憶（Memory）もリセットしました。");
+            }
+            else
+            {
+                Debug.LogWarning("Python側の記憶リセット通信に失敗しました: " + request.error);
+            }
+        }
     }
 
     private void ResetTerrain()
@@ -273,13 +412,13 @@ public class MockMetaAIManager : MonoBehaviour
 
             if (playerController != null)
             {
-                playerController.enabled = true;
                 playerController.RespawnReset();
             }
         }
 
         nextSpawnX = playerStartPos.x;
         currentPieceCount = 0;
+        consecutiveHoleCount = 0;
         isGoalSpawned = false;
 
         if (startPrefab != null)
@@ -298,7 +437,34 @@ public class MockMetaAIManager : MonoBehaviour
         currentSurvivalTime = 0f;
         currentLeftTime = 0f;
         currentRightTime = 0f;
+        UpdatePlayTimeUI();
         isPlaying = true;
+    }
+
+    // 10回達成後の実験リセット（Pキー用：Unity・Python双方をリセット）
+    public void RestartFullExperiment()
+    {
+        currentClearCount = 0;
+        totalMissCount = 0;
+        trialProbability = (experimentMode == ExperimentMode.FixedDifficulty) ? fixedProbability : 0.5f;
+        isGameCompleted = false;
+
+        if (goalText != null) goalText.gameObject.SetActive(false);
+        if (gmText != null) gmText.text = "";
+
+        UpdatePublicClearUI();
+        ResetTerrain();
+        UpdateDebugDisplay();
+
+        // Python側の短期記憶と試行カウンターもリセット
+        StartCoroutine(SendResetMemoryToServer());
+    }
+
+    private bool IsHolePiece(GameObject prefab)
+    {
+        if (prefab == null) return false;
+        string lowerName = prefab.name.ToLower();
+        return lowerName.Contains("piece_hole");
     }
 
     private void SpawnNextPiece(bool forceSafe = false)
@@ -313,6 +479,7 @@ public class MockMetaAIManager : MonoBehaviour
             pieceToSpawn = goalPrefab;
             spawnedType = "Goal";
             isGoalSpawned = true;
+            consecutiveHoleCount = 0;
         }
         else
         {
@@ -321,11 +488,46 @@ public class MockMetaAIManager : MonoBehaviour
             {
                 pieceToSpawn = reliefPieces[Random.Range(0, reliefPieces.Length)];
                 spawnedType = "Relief";
+                consecutiveHoleCount = 0;
             }
             else
             {
-                pieceToSpawn = trialPieces[Random.Range(0, trialPieces.Length)];
-                spawnedType = "Trial";
+                if (consecutiveHoleCount >= 3)
+                {
+                    List<GameObject> nonHoleTrials = new List<GameObject>();
+                    foreach (var p in trialPieces)
+                    {
+                        if (!IsHolePiece(p))
+                        {
+                            nonHoleTrials.Add(p);
+                        }
+                    }
+
+                    if (nonHoleTrials.Count > 0)
+                    {
+                        pieceToSpawn = nonHoleTrials[Random.Range(0, nonHoleTrials.Count)];
+                        spawnedType = "Trial";
+                    }
+                    else
+                    {
+                        pieceToSpawn = reliefPieces[Random.Range(0, reliefPieces.Length)];
+                        spawnedType = "Relief";
+                    }
+                }
+                else
+                {
+                    pieceToSpawn = trialPieces[Random.Range(0, trialPieces.Length)];
+                    spawnedType = "Trial";
+                }
+
+                if (IsHolePiece(pieceToSpawn))
+                {
+                    consecutiveHoleCount++;
+                }
+                else
+                {
+                    consecutiveHoleCount = 0;
+                }
             }
             currentPieceCount++;
         }
@@ -340,6 +542,24 @@ public class MockMetaAIManager : MonoBehaviour
         }
     }
 
+    private void UpdatePublicClearUI()
+    {
+        if (clearProgressText != null)
+        {
+            clearProgressText.text = $"{currentClearCount} / {targetClearCount}";
+        }
+    }
+
+    private void UpdatePlayTimeUI()
+    {
+        if (playTimeText != null)
+        {
+            int minutes = Mathf.FloorToInt(currentSurvivalTime / 60f);
+            int seconds = Mathf.FloorToInt(currentSurvivalTime % 60f);
+            playTimeText.text = $"{minutes}:{seconds:00}";
+        }
+    }
+
     private void UpdateDebugDisplay()
     {
         if (debugText != null)
@@ -347,7 +567,8 @@ public class MockMetaAIManager : MonoBehaviour
             float reliefProb = 1.0f - trialProbability;
             int jumps = playerController != null ? playerController.totalJumpCount : 0;
             int depleted = playerController != null ? playerController.staminaDepletedCount : 0;
-            debugText.text = $"試練確率: {trialProbability * 100:F1}%\n" +
+            debugText.text = $"[モード: {experimentMode}]\n" +
+                             $"試練確率: {trialProbability * 100:F1}%\n" +
                              $"救済確率: {reliefProb * 100:F1}%\n" +
                              $"生存時間: {currentSurvivalTime:F1}秒\n" +
                              $"ジャンプ: {jumps}回\n" +
@@ -358,8 +579,14 @@ public class MockMetaAIManager : MonoBehaviour
 
     private IEnumerator WaitAndResetForGoal()
     {
-        yield return new WaitForSeconds(5.0f);
-        if (goalText != null) goalText.gameObject.SetActive(false);
-        ResetTerrain();
+        yield return new WaitForSeconds(3.0f);
+        if (!isGameCompleted && goalText != null)
+        {
+            goalText.gameObject.SetActive(false);
+        }
+        if (!isGameCompleted)
+        {
+            ResetTerrain();
+        }
     }
 }

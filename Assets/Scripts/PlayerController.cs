@@ -1,12 +1,13 @@
 using UnityEngine;
 using UnityEngine.UI; // UI操作に必要
+
 public class PlayerController : MonoBehaviour
 {
     [Header("ジャンプ力")]
     public float jumpForce = 6f;
     [Header("歩き速度")]
     public float moveSpeed = 5.0f;
-    [Header("ダッシュ速度")] // 【追加】ダッシュ時の速度設定
+    [Header("ダッシュ速度")]
     public float dashSpeed = 10.0f;
     [Header("スタミナ設定")]
     public Slider StaminaGauge;      // 作成したStaminaGaugeをInspectorで割り当て
@@ -26,19 +27,20 @@ public class PlayerController : MonoBehaviour
     public float totalDashTime = 0f;     // ダッシュした合計時間
 
     private Rigidbody2D rb;
+    private bool isControlLocked = false; // 【追加】クリア中など操作だけをロックするフラグ（LateUpdateは生かす）
 
     // --- ジャンプ制御用の変数 ---
-    public int jumpCount = 0;            // 実際にジャンプした回数
-    public int totalJumpCount = 0;
-    private int maxJumps = 2; // ジャンプできる最大回数（2段ジャンプ）
+    public int jumpCount = 0;            // ジャンプ制限用の回数（着地でリセット）
+    public int totalJumpCount = 0;       // 累計ジャンプ回数（死亡・クリア時のみリセット）
+    private int maxJumps = 2;            // ジャンプできる最大回数（2段ジャンプ）
 
     void Start()
     {
         // プレイヤーの物理エンジン（重力）を取得
         rb = GetComponent<Rigidbody2D>();
 
-        // 【追加】ゲーム開始時は必ず操作を有効にする
         this.enabled = true;
+        isControlLocked = false;
 
         currentStamina = maxStamina;
         if (StaminaGauge != null)
@@ -46,7 +48,7 @@ public class PlayerController : MonoBehaviour
             StaminaGauge.maxValue = maxStamina;
             StaminaGauge.value = currentStamina;
 
-            if (StaminaGauge != null && StaminaGauge.fillRect != null)
+            if (StaminaGauge.fillRect != null)
             {
                 staminaFillImage = StaminaGauge.fillRect.GetComponent<Image>();
                 if (staminaFillImage != null)
@@ -59,50 +61,8 @@ public class PlayerController : MonoBehaviour
 
     void Update()
     {
-        void HandleStaminaAndDash(bool wantsToDash)
-        {
-            if (wantsToDash && !isExhausted && currentStamina > 0f)
-            {
-                currentStamina -= dashDrainRate * Time.deltaTime;
-                totalDashTime += Time.deltaTime;
-
-                if (currentStamina <= 0f)
-                {
-                    currentStamina = 0f;
-                    isExhausted = true; // スタミナ切れ（MAXになるまでダッシュ不可）
-                    staminaDepletedCount++;
-                }
-            }
-            else
-            {
-                currentStamina += staminaRegenRate * Time.deltaTime;
-                if (currentStamina >= maxStamina)
-                {
-                    currentStamina = maxStamina;
-                    isExhausted = false; // MAXまで回復したら制限解除
-                }
-            }
-
-            // UIゲージの数値・色・位置を更新
-            if (StaminaGauge != null)
-            {
-                StaminaGauge.value = currentStamina;
-
-                if (staminaFillImage != null)
-                {
-                    // 0のときは完全に非表示にして「残りかす」を消す
-                    staminaFillImage.enabled = (currentStamina > 0.05f);
-
-                    // スタミナ切れ回復中は赤色、通常時は緑色に設定
-                    staminaFillImage.color = isExhausted ? exhaustedStaminaColor : normalStaminaColor;
-                }
-
-                if (Camera.main != null)
-                {
-                    StaminaGauge.transform.position = Camera.main.WorldToScreenPoint(transform.position + gaugeOffset);
-                }
-            }
-        }
+        // ゴール後などの操作ロック中は移動・ジャンプ・落下死亡判定を止める（ゲージ追従はLateUpdateで継続）
+        if (isControlLocked) return;
 
         // Aキー(-1) / Dキー(1) の入力を受け取る
         float moveInput = Input.GetAxisRaw("Horizontal");
@@ -130,7 +90,7 @@ public class PlayerController : MonoBehaviour
                 rb.velocity = new Vector2(rb.velocity.x, 0f);
                 rb.velocity = new Vector2(rb.velocity.x, jumpForce);
 
-                jumpCount++; // ジャンプ回数を1増やす
+                jumpCount++;      // ジャンプ回数を1増やす
                 totalJumpCount++; // 総ジャンプ回数を1増やす
             }
         }
@@ -139,6 +99,56 @@ public class PlayerController : MonoBehaviour
         if (transform.position.y < -10.0f)
         {
             Die();
+        }
+    }
+
+    // 【正しい位置】Update()の外（クラス直下）に配置
+    void HandleStaminaAndDash(bool wantsToDash)
+    {
+        if (wantsToDash && !isExhausted && currentStamina > 0f)
+        {
+            currentStamina -= dashDrainRate * Time.deltaTime;
+            totalDashTime += Time.deltaTime;
+
+            if (currentStamina <= 0f)
+            {
+                currentStamina = 0f;
+                isExhausted = true; // スタミナ切れ（MAXになるまでダッシュ不可）
+                staminaDepletedCount++;
+            }
+        }
+        else
+        {
+            currentStamina += staminaRegenRate * Time.deltaTime;
+            if (currentStamina >= maxStamina)
+            {
+                currentStamina = maxStamina;
+                isExhausted = false; // MAXまで回復したら制限解除
+            }
+        }
+
+        // UIゲージの数値・色を更新
+        if (StaminaGauge != null)
+        {
+            StaminaGauge.value = currentStamina;
+
+            if (staminaFillImage != null)
+            {
+                // 0のときは完全に非表示にして「残りかす」を消す
+                staminaFillImage.enabled = (currentStamina > 0.05f);
+
+                // スタミナ切れ回復中は赤色、通常時は緑色に設定
+                staminaFillImage.color = isExhausted ? exhaustedStaminaColor : normalStaminaColor;
+            }
+        }
+    }
+
+    // 【正しい位置】移動やカメラ更新のあとに毎フレーム必ず頭上へ追従させる
+    void LateUpdate()
+    {
+        if (StaminaGauge != null && Camera.main != null)
+        {
+            StaminaGauge.transform.position = Camera.main.WorldToScreenPoint(transform.position + gaugeOffset);
         }
     }
 
@@ -159,29 +169,27 @@ public class PlayerController : MonoBehaviour
         MockMetaAIManager aiManager = FindObjectOfType<MockMetaAIManager>();
         if (aiManager != null)
         {
-            aiManager.OnPlayerDeath(); // 生存時間の計測等はAIマネージャー側で行う
+            aiManager.OnPlayerDeath();
         }
 
         // 落下速度とジャンプ回数をリセット
         rb.velocity = Vector2.zero;
         jumpCount = 0;
-
-        // ※位置を初期位置に戻す処理（startPosition）は、
-        //  先ほど追加した MockMetaAIManager の ResetTerrain() 側で地形リセットと同時に行われます。
     }
 
     // ---------------------------------------------------------
-    // 【メモ】ゴールに触れたときの処理 (Trigger判定)
+    // ゴールに触れたときの処理 (Trigger判定)
     // ---------------------------------------------------------
     private void OnTriggerEnter2D(Collider2D collision)
     {
-        if (collision.CompareTag("Goal"))
+        if (collision.CompareTag("Goal") && !isControlLocked)
         {
             Debug.Log("クリア！ゴールに到達しました！");
 
-            // 1. プレイヤーの操作を完全停止（速度と移動・ジャンプ入力を無効化）
+            // 1. 操作と重力落下だけを停止（LateUpdateによるゲージ追従は維持）
+            isControlLocked = true;
             rb.velocity = Vector2.zero;
-            this.enabled = false; // PlayerControllerスクリプト自体を一時停止して操作を受け付けなくする
+            rb.simulated = false;
 
             // 2. AIマネージャーにゴールを通知する
             MockMetaAIManager aiManager = FindObjectOfType<MockMetaAIManager>();
@@ -193,18 +201,19 @@ public class PlayerController : MonoBehaviour
     }
 
     // ---------------------------------------------------------
-    // 【メモ】リスポーン時に外部（AIマネージャー等）から呼ばれて操作を復帰させる関数
+    // リスポーン時に外部（AIマネージャー等）から呼ばれて操作を復帰させる関数
     // ---------------------------------------------------------
     public void RespawnReset()
     {
-        this.enabled = true; // 操作を再び有効化
+        this.enabled = true;
+        isControlLocked = false;
 
-        // rbがまだ取得されていない場合の安全装置
         if (rb == null)
         {
             rb = GetComponent<Rigidbody2D>();
         }
 
+        rb.simulated = true;
         rb.velocity = Vector2.zero;
         jumpCount = 0;
 
