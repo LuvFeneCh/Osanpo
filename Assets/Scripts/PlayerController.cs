@@ -155,11 +155,18 @@ public class PlayerController : MonoBehaviour
     // --- 着地判定 ---
     private void OnCollisionEnter2D(Collision2D collision)
     {
-        // ぶつかった相手のタグが "Ground" だった場合
         if (collision.gameObject.CompareTag("Ground"))
         {
-            // ジャンプ回数をリセット
-            jumpCount = 0;
+            foreach (ContactPoint2D contact in collision.contacts)
+            {
+                // normal.y が 0.5 より上向きなら「足元の地面に着地した」と判定
+                // 側面（壁）や天井への接触ではリセットしない
+                if (contact.normal.y > 0.5f)
+                {
+                    jumpCount = 0;
+                    break;
+                }
+            }
         }
     }
 
